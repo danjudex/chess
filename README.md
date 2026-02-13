@@ -57,6 +57,14 @@ flowchart LR
 - высокая пропускная способность
 - типизация без лишней runtime-валидации
 
+Преимущества для фронтенда (Next.js, SPA + SSR):
+
+- единые TypeScript-контракты между backend и frontend (DTO/events)
+- меньше рассинхронизации типов при развитии API и WS-сообщений
+- удобная интеграция с Next.js: SSR для SEO-страниц и SPA-режим для игрового realtime UI
+- предсказуемая модель сообщений для WS-каналов (`move_applied`, `engine_analysis`)
+- упрощение onboarding: frontend и backend работают с одинаковой доменной моделью
+
 Риски:
 
 - молодая экосистема
@@ -180,6 +188,38 @@ erDiagram
 
 ## 9. Поток обработки хода
 
+### 9.1 Контракт событий
+
+Request (`chess.engine.request`):
+
+```json
+{
+  "event_id": "uuid",
+  "correlation_id": "uuid",
+  "game_id": "uuid",
+  "move_uci": "e2e4",
+  "fen_before": "string",
+  "created_at": "timestamp"
+}
+```
+
+Response (`chess.engine.response`):
+
+```json
+{
+  "event_id": "uuid",
+  "correlation_id": "uuid",
+  "game_id": "uuid",
+  "best_move_uci": "e7e5",
+  "evaluation_cp": 24,
+  "depth": 16,
+  "status": "ok | timeout | error",
+  "created_at": "timestamp"
+}
+```
+
+### 9.2 Happy path
+
 ```mermaid
 sequenceDiagram
     participant Client
@@ -189,14 +229,44 @@ sequenceDiagram
     participant Engine as Stockfish
 
     Client->>WS: WS move
-    WS->>DB: save move
-    WS->>NATS: publish event
+    WS->>NATS: subscribe chess.engine.response (startup)
+    WS->>WS: validate move + idempotency key
+    WS->>DB: save move + update FEN (tx)
+    WS->>NATS: publish chess.engine.request (with correlation_id)
+    WS->>Client: broadcast move_applied
     NATS->>Engine: request
-    Engine->>NATS: response
-    WS->>Client: broadcast move
+    Engine->>NATS: publish chess.engine.response (same correlation_id)
+    NATS->>WS: deliver by subscription
+    WS->>DB: save engine analysis (optional)
+    WS->>Client: broadcast engine_analysis
 ```
 
-Блокирующих операций нет.
+### 9.3 Failure path (timeout / retry)
+
+```mermaid
+sequenceDiagram
+    participant WS as Elysia
+    participant NATS
+    participant Engine as Stockfish
+    participant DB as PostgreSQL
+
+    WS->>NATS: publish chess.engine.request
+    NATS->>Engine: request
+    Engine--xNATS: no response in timeout
+    WS->>WS: timeout reached
+    WS->>DB: mark analysis_pending
+    WS->>Client: move accepted, analysis pending
+    WS->>NATS: retry with same correlation_id
+```
+
+### 9.4 Гарантии и инварианты
+
+- `correlation_id` связывает request/response и защищает от дубликатов.
+- Elysia получает ответ не "напрямую", а через подписку на `chess.engine.response`.
+- Запись хода и обновление FEN выполняются транзакционно в PostgreSQL.
+- Повторная доставка событий обрабатывается идемпотентно по `event_id`.
+- На время расчёта движка event loop WebSocket-сервера не блокируется.
+- При недоступности движка партия продолжается, анализ может быть отложен.
 
 ---
 
@@ -205,11 +275,13 @@ sequenceDiagram
 - Web-серверы stateless
 - Stockfish масштабируется добавлением воркеров
 - NATS — центральная шина событий
-- WebSocket — sticky sessions через load balancer
+- Рекомендуемый load balancer: HAProxy (без vendor lock-in)
+- Nginx допустим, но для high-concurrency WebSocket обычно выбирается HAProxy
+- WebSocket routing: sticky sessions только при наличии локального session state
 
 ```mermaid
 flowchart LR
-    LB["Load Balancer"]
+    LB["HAProxy"]
     WS1["Elysia #1"]
     WS2["Elysia #2"]
     NATS["NATS"]
@@ -249,6 +321,7 @@ flowchart LR
 Утвердить стек:
 
 - Elysia + Bun (WebSocket gateway)
+- Next.js frontend (гибрид SPA + SSR для SEO)
 - NATS (message bus)
 - Stockfish worker pool
 - PostgreSQL (state и history)
